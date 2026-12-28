@@ -86,6 +86,8 @@ DEFAULT_CONFIG = {
         "api_key": "",
         "model": "deepseek-chat",
         "timeout": 120,
+        # 用户自定义的周报提示词；为空则回退到内置 docs/周报提示词
+        "custom_prompt": "",
     },
     "git": {
         "commit_template": "Update weekly report {date}",

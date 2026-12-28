@@ -133,6 +133,9 @@ class SettingsPanel(QWidget):
         tab = QWidget()
         form = QFormLayout(tab)
         form.setContentsMargins(16, 16, 16, 16)
+        self.ed_author = QLineEdit()
+        self.ed_author.setPlaceholderText(I18n.tr("config.general.author_placeholder"))
+        form.addRow(I18n.tr("config.general.author"), self.ed_author)
         self.chk_auto_start = QCheckBox(I18n.tr("config.general.auto_start"))
         self.chk_check_update = QCheckBox(I18n.tr("config.general.check_update_on_start"))
         form.addRow(self.chk_auto_start)
@@ -318,6 +321,7 @@ class SettingsPanel(QWidget):
     # ------------------------------------------------------------------
     def load_values(self):
         s = self._s
+        self.ed_author.setText(s.get("author", ""))
         # 开机自启状态以注册表为准（唯一来源），不再读 config.json
         self.chk_auto_start.setChecked(is_auto_start_enabled())
         self.chk_check_update.setChecked(s.get("general.check_update_on_start", True))
@@ -348,6 +352,7 @@ class SettingsPanel(QWidget):
     def save(self):
         """写回配置并同步开机自启注册表。"""
         s = self._s
+        s.set("author", self.ed_author.text().strip())
         s.set("general.check_update_on_start", self.chk_check_update.isChecked())
         s.set("reminder.enabled", self.chk_reminder.isChecked())
         s.set("tasks.auto_carry_over", self.chk_auto_carry.isChecked())

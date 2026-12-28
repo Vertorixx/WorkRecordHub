@@ -10,16 +10,21 @@ from PySide6.QtWidgets import (
 
 from config.i18n import I18n
 from core import note_ops
-from core.ai_weekly import generate_weekly_report
+from core.ai_weekly import build_weekly_prompt, generate_weekly_report
 from core.weekly_ops import (
     create_or_update_weekly, get_daily_summary, get_manual_notes,
     publish_target_path, publish_weekly, set_manual_notes, weekly_path_for,
 )
 from ui.components import Card, PageHeader, show_toast
+from ui.dialogs.ai_debug_dialog import AIDebugDialog, show_prompt_dialog
 
 
 class _AIWorker(QThread):
-    succeeded = Signal(str)
+    """跑在后台线程的 AI 调用；同时暴露请求/原始响应/错误给 UI。"""
+
+    prepared = Signal(str, str)            # system_prompt, user_prompt
+    raw_response = Signal(str)            # AI 原始 content（未清洗）
+    succeeded = Signal(str)                # 清洗后的周报正文
     failed = Signal(str)
 
     def __init__(self, records: str, friday: date):
@@ -29,15 +34,81 @@ class _AIWorker(QThread):
 
     def run(self):
         try:
-            self.succeeded.emit(generate_weekly_report(self._records, self._friday))
+            system_prompt, user_prompt, _b, _m = build_weekly_prompt(
+                self._records, self._friday
+            )
+            self.prepared.emit(system_prompt, user_prompt)
+            # generate_weekly_report 内部会重新拼一次 messages 并请求，
+            # 这里我们无法直接拿到原始 content，所以用 _raw_chat 替代。
+            from core import ai_weekly
+            raw = self._call_raw(system_prompt, user_prompt)
+            self.raw_response.emit(raw)
+            cleaned = ai_weekly._clean_output(raw)
+            if not cleaned:
+                raise ValueError(I18n.tr("ai.error.empty"))
+            self.succeeded.emit(cleaned)
         except Exception as exc:
             self.failed.emit(str(exc))
+
+    def _call_raw(self, system_prompt: str, user_prompt: str) -> str:
+        """与 generate_weekly_report 同样的请求，但返回原始 content（未清洗）。"""
+        import json as _json
+        import urllib.request
+        import urllib.error
+        import http.client
+        from config.settings import AppSettings
+        from core import ai_weekly as aw
+
+        settings = AppSettings()
+        base_url = settings.get("ai.base_url", "").strip()
+        api_key = settings.get("ai.api_key", "").strip()
+        model = settings.get("ai.model", "").strip()
+        timeout_value = settings.get("ai.timeout", 120)
+        try:
+            timeout = float(timeout_value)
+        except (TypeError, ValueError):
+            timeout = 0
+
+        payload = _json.dumps({
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "stream": False,
+        }, ensure_ascii=False).encode("utf-8")
+        headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        request = urllib.request.Request(
+            aw._chat_completions_url(base_url), data=payload, headers=headers, method="POST"
+        )
+        url = request.full_url
+        timeout_text = f"{timeout:g}"
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                return aw._response_text(response)
+        except urllib.error.HTTPError as exc:
+            message = aw._redact(aw._http_error_message(exc), api_key)
+            error_key = aw._http_error_key(exc.code)
+            raise ValueError(I18n.tr(
+                error_key, code=exc.code, message=message, url=url
+            ))
+        except TimeoutError:
+            raise ValueError(I18n.tr("ai.error.timeout", timeout=timeout_text, url=url))
+        except (urllib.error.URLError, ConnectionError, http.client.HTTPException) as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError):
+                raise ValueError(I18n.tr("ai.error.timeout", timeout=timeout_text, url=url))
+            message = aw._redact(str(reason), api_key)
+            raise ValueError(I18n.tr("ai.error.network", error=message, url=url))
 
 
 class PublishPage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._worker = None
+        self._debug_dialog = None
         self._selected_friday = None
 
         root = QVBoxLayout(self)
@@ -79,6 +150,10 @@ class PublishPage(QWidget):
         self.ai_btn = QPushButton(I18n.tr("weekly.page.ai_generate"))
         self.ai_btn.clicked.connect(self._generate_ai)
         notes_card.add_header_action(self.ai_btn)
+        self.prompt_btn = QPushButton(I18n.tr("ai.debug.view_prompt"))
+        self.prompt_btn.setProperty("role", "ghost")
+        self.prompt_btn.clicked.connect(self._show_prompt)
+        notes_card.add_header_action(self.prompt_btn)
         self.notes_edit = QPlainTextEdit()
         self.notes_edit.setPlaceholderText(I18n.tr("weekly.page.notes_placeholder"))
         notes_card.body.addWidget(self.notes_edit)
@@ -213,11 +288,46 @@ class PublishPage(QWidget):
         self._set_status(I18n.tr("weekly.page.generating"))
         worker = _AIWorker(records, self._selected_friday)
         self._worker = worker
+        worker.prepared.connect(self._on_ai_prepared)
+        worker.raw_response.connect(self._on_ai_raw_response)
         worker.succeeded.connect(self._on_ai_succeeded)
         worker.failed.connect(self._on_ai_failed)
         worker.finished.connect(self._on_ai_finished)
         worker.finished.connect(worker.deleteLater)
         worker.start()
+
+    def _show_prompt(self):
+        """弹出只读窗口查看当前 system prompt。"""
+        if self._selected_friday is None:
+            return
+        records = self.daily_edit.toPlainText()
+        try:
+            system_prompt, _user, _b, _m = build_weekly_prompt(
+                records, self._selected_friday
+            )
+        except Exception as exc:
+            self._show_error(str(exc))
+            return
+        show_prompt_dialog(self, system_prompt)
+
+    def _on_ai_prepared(self, system_prompt: str, user_prompt: str):
+        """worker 拿到 system+user 后立刻弹出调试窗口。"""
+        if self._debug_dialog is not None:
+            try:
+                self._debug_dialog.close()
+            except Exception:
+                pass
+        dialog = AIDebugDialog(system_prompt, user_prompt, self)
+        dialog.set_status(I18n.tr("ai.debug.waiting"))
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+        self._debug_dialog = dialog
+
+    def _on_ai_raw_response(self, raw: str):
+        if self._debug_dialog is not None:
+            self._debug_dialog.set_response(raw)
+            self._debug_dialog.set_status(I18n.tr("ai.debug.done"))
 
     def _on_ai_succeeded(self, content: str):
         self.notes_edit.setPlainText(content)
@@ -227,6 +337,9 @@ class PublishPage(QWidget):
 
     def _on_ai_failed(self, message: str):
         self._set_status(I18n.tr("weekly.page.failed"))
+        if self._debug_dialog is not None:
+            self._debug_dialog.set_error(message)
+            self._debug_dialog.set_status(I18n.tr("ai.debug.failed"))
         QMessageBox.warning(
             self, I18n.tr("weekly.page.ai_failed_title"), message
         )

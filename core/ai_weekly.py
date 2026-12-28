@@ -22,6 +22,15 @@ def _resource_path(*parts) -> str:
 
 
 def _load_prompt() -> str:
+    """返回当前生效的 system prompt。
+
+    优先级：用户自定义（ai.custom_prompt）> 内置 docs/周报提示词 文件。
+    自定义内容为空时自动回退到内置模板，便于「恢复默认」。
+    """
+    settings = AppSettings()
+    custom = (settings.get("ai.custom_prompt", "") or "").strip()
+    if custom:
+        return custom
     path = _resource_path("docs", "周报提示词")
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -30,6 +39,24 @@ def _load_prompt() -> str:
         raise ValueError(I18n.tr("ai.error.prompt_missing"))
     # 文档末尾是供手工粘贴的占位区，API 的原始记录由 user 消息单独传入。
     return prompt.split("待整理的工作记录", 1)[0].strip()
+
+
+def load_default_prompt() -> str:
+    """返回内置默认提示词（不含占位区），供「查看提示词」窗口回填。"""
+    path = _resource_path("docs", "周报提示词")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            prompt = f.read()
+    except OSError:
+        raise ValueError(I18n.tr("ai.error.prompt_missing"))
+    return prompt.split("待整理的工作记录", 1)[0].strip()
+
+
+def save_custom_prompt(text: str):
+    """保存用户自定义提示词到 config.json；传空字符串即恢复默认。"""
+    settings = AppSettings()
+    settings.set("ai.custom_prompt", (text or "").strip())
+    settings.save()
 
 
 def _chat_completions_url(base_url: str) -> str:
@@ -127,6 +154,23 @@ def _redact(text: str, api_key: str) -> str:
     return text.replace(api_key, "***") if api_key else text
 
 
+def build_weekly_prompt(records: str, target_date: date):
+    """拼装发送给 AI 的 system + user 消息，返回 (system, user, base_url, model)。
+
+    供 UI 在「查看提示词」「调试窗口」中复用同一份内容，避免两处实现漂移。
+    """
+    settings = AppSettings()
+    base_url = settings.get("ai.base_url", "").strip()
+    model = settings.get("ai.model", "").strip()
+    friday = _friday_of_week(target_date)
+    system = _load_prompt()
+    user = (
+        f"本次周报日期：{friday.strftime('%Y.%m.%d')}\n\n"
+        f"待整理的本周每日工作记录如下：\n\n{records.strip()}"
+    )
+    return system, user, base_url, model
+
+
 def generate_weekly_report(records: str, target_date: date) -> str:
     """将日报原文发送到所配置的兼容服务，返回可编辑的周报正文。"""
     if not records.strip():
@@ -151,15 +195,11 @@ def generate_weekly_report(records: str, target_date: date) -> str:
     if timeout <= 0:
         raise ValueError(I18n.tr("ai.error.invalid_timeout", timeout=timeout_value))
 
-    friday = _friday_of_week(target_date)
-    user_prompt = (
-        f"本次周报日期：{friday.strftime('%Y.%m.%d')}\n\n"
-        f"待整理的本周每日工作记录如下：\n\n{records.strip()}"
-    )
+    system_prompt, user_prompt, _b, _m = build_weekly_prompt(records, target_date)
     payload = json.dumps({
         "model": model,
         "messages": [
-            {"role": "system", "content": _load_prompt()},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_prompt},
         ],
         "stream": False,
