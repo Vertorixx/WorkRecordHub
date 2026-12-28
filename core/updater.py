@@ -11,6 +11,7 @@ import json
 import os
 import re
 import tempfile
+import time
 import urllib.request
 from dataclasses import dataclass
 from urllib.parse import urlparse
@@ -23,6 +24,10 @@ _TIMEOUT = 10  # seconds
 _CHUNK_SIZE = 64 * 1024
 _MAX_INSTALLER_SIZE = 300 * 1024 * 1024
 _MAX_METADATA_SIZE = 1024 * 1024
+# 下载中断时的自动重试次数（不含首次）
+_MAX_RETRIES = 2
+# 每次重试前的等待秒数（线性退避：2s、4s）
+_RETRY_BACKOFF_SECONDS = (2, 4)
 
 
 @dataclass(frozen=True)
@@ -127,11 +132,75 @@ def _file_sha256(path: str) -> str:
     return digest.hexdigest()
 
 
+def _download_with_resume(info: UpdateInfo, part_path: str,
+                          progress_callback=None, cancel_event=None) -> int:
+    """单次下载到 part_path，支持 Range 断点续传，返回本次累计接收字节数。
+
+    - 若 part_path 已存在，发送 Range: bytes=<existing>- 从断点续传
+    - 服务器不支持 Range（返回 200 而不是 206）时，从头覆盖写
+    - 网络中断时抛异常，由外层重试循环捕获
+    """
+    existing = os.path.getsize(part_path) if os.path.isfile(part_path) else 0
+    # 已经下满了就不再请求
+    if info.size and existing >= info.size:
+        return existing
+
+    headers = {"User-Agent": "WorkRecordHub-Updater"}
+    if existing > 0:
+        headers["Range"] = f"bytes={existing}-"
+    req = urllib.request.Request(info.download_url, headers=headers)
+
+    with _urlopen(req) as resp:
+        _validate_url(resp.geturl())
+        status = getattr(resp, "status", 200)
+        # 服务器不支持 Range（返回 200），放弃断点，从头写
+        if existing > 0 and status == 200:
+            existing = 0
+            mode = "wb"
+        else:
+            mode = "ab"
+
+        try:
+            total = int(resp.headers.get("Content-Length") or 0)
+        except ValueError:
+            total = 0
+        # 带 Range 请求时 Content-Length 是剩余字节数；总大小以 info.size 为准
+        expected_total = info.size or (existing + total)
+
+        if expected_total > _MAX_INSTALLER_SIZE:
+            raise ValueError("update installer exceeds the size limit")
+        if info.size and total and (existing + total) != info.size and status == 206:
+            raise ValueError("update installer Content-Length mismatch")
+
+        if progress_callback:
+            progress_callback(existing, expected_total)
+
+        received = existing
+        with open(part_path, mode) as f:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise DownloadCancelled()
+                chunk = resp.read(_CHUNK_SIZE)
+                if not chunk:
+                    break
+                received += len(chunk)
+                if received > _MAX_INSTALLER_SIZE:
+                    raise ValueError("update installer exceeds the size limit")
+                if info.size and received > info.size:
+                    raise ValueError("update installer exceeds the declared size")
+                f.write(chunk)
+                if progress_callback:
+                    progress_callback(received, expected_total)
+    return received
+
+
 def download_installer(info: UpdateInfo, directory: str = None,
                        progress_callback=None, cancel_event=None) -> str:
     """下载并校验安装器，成功后返回正式文件路径。
 
-    文件先写入 .part；取消、大小不符或 SHA256 不符时均不会替换正式文件。
+    - 已下载且校验通过的安装器直接复用
+    - 网络中断时自动重试最多 _MAX_RETRIES 次，支持断点续传
+    - 文件先写入 .part；取消、大小不符或 SHA256 不符时均不替换正式文件
     """
     if not info.download_url:
         raise ValueError("update download URL is empty")
@@ -155,49 +224,50 @@ def download_installer(info: UpdateInfo, directory: str = None,
                 progress_callback(info.size, info.size)
             return final_path
 
-    req = urllib.request.Request(
-        info.download_url, headers={"User-Agent": "WorkRecordHub-Updater"}
-    )
-    received = 0
-    try:
-        with _urlopen(req) as resp:
-            _validate_url(resp.geturl())
-            try:
-                total = int(resp.headers.get("Content-Length") or 0)
-            except ValueError:
-                total = 0
-            if total > _MAX_INSTALLER_SIZE:
-                raise ValueError("update installer exceeds the size limit")
-            if info.size and total and total != info.size:
-                raise ValueError("update installer Content-Length mismatch")
-            if progress_callback:
-                progress_callback(0, info.size or total)
-
-            with open(part_path, "wb") as f:
-                while True:
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise DownloadCancelled()
-                    chunk = resp.read(_CHUNK_SIZE)
-                    if not chunk:
-                        break
-                    received += len(chunk)
-                    if received > _MAX_INSTALLER_SIZE:
-                        raise ValueError("update installer exceeds the size limit")
-                    if info.size and received > info.size:
-                        raise ValueError("update installer exceeds the declared size")
-                    f.write(chunk)
-                    if progress_callback:
-                        progress_callback(received, info.size or total)
-
-        if info.size and received != info.size:
-            raise ValueError("update installer size mismatch")
-        if _file_sha256(part_path) != info.sha256:
-            raise ValueError("update installer SHA256 mismatch")
-        os.replace(part_path, final_path)
-        return final_path
-    except Exception:
+    last_error = None
+    for attempt in range(_MAX_RETRIES + 1):
         try:
-            os.remove(part_path)
-        except FileNotFoundError:
-            pass
-        raise
+            received = _download_with_resume(
+                info, part_path, progress_callback, cancel_event
+            )
+            # 校验大小
+            if info.size and received != info.size:
+                raise ValueError(
+                    f"update installer size mismatch "
+                    f"(expected {info.size}, got {received})"
+                )
+            # 校验哈希
+            if _file_sha256(part_path) != info.sha256:
+                raise ValueError("update installer SHA256 mismatch")
+            # 全部通过，原子替换
+            os.replace(part_path, final_path)
+            return final_path
+        except DownloadCancelled:
+            # 用户主动取消，不重试
+            raise
+        except Exception as exc:
+            last_error = exc
+            # 最后一次重试不再等待
+            if attempt >= _MAX_RETRIES:
+                break
+            # 等待退避后继续，part 文件保留以便断点续传
+            backoff = _RETRY_BACKOFF_SECONDS[
+                min(attempt, len(_RETRY_BACKOFF_SECONDS) - 1)
+            ]
+            if cancel_event is not None:
+                # 退避期间也要响应取消
+                try:
+                    cancel_event.wait(timeout=backoff)
+                except Exception:
+                    pass
+                if cancel_event.is_set():
+                    raise DownloadCancelled()
+            else:
+                time.sleep(backoff)
+
+    # 重试用尽，清理 part 文件
+    try:
+        os.remove(part_path)
+    except FileNotFoundError:
+        pass
+    raise last_error
