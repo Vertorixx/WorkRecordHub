@@ -11,7 +11,7 @@ from datetime import datetime
 from typing import List, Dict, Optional
 
 from core.note_ops import (
-    _subdir, _friday_of_week, _week_info, _create_file,
+    _subdir, _friday_of_week, workweek_weekno, _create_file,
     TASK_COLUMNS, TASK_COL_IDX, TASK_SEPARATOR, MIN_TASK_LINES,
     normalize_task_cells,
 )
@@ -146,7 +146,7 @@ def format_minutes(minutes: int) -> str:
 def week_label_for(day) -> str:
     """返回日期所属周的任务周次标签，如 2026-12-18-W51。"""
     friday = _friday_of_week(day)
-    week, _ = _week_info(friday)
+    week = workweek_weekno(friday)
     return f"{friday.isoformat()}-W{week}"
 
 

@@ -33,6 +33,26 @@ def _week_info(d: date) -> tuple:
     return week, weekday
 
 
+def _workweek_anchor(d: date) -> date:
+    """返回 d 所在工作周的周一日期（周数统一以它为基准，避免跨年断裂）。"""
+    weekday = d.isocalendar()[2]  # 1=Mon .. 7=Sun
+    return d - timedelta(days=weekday - 1)
+
+
+def workweek_weekno(d: date) -> int:
+    """返回 d 所在工作周统一使用的周数。
+
+    背景: strftime("%W") 按「日历年」计周数，跨年工作周（如
+    2026-12-28 ~ 2027-01-03）会被拆成上一年 W52 与当年 W0 两段，导致
+    同一周的日报/周报文件名周数前缀不一致。这里统一取「工作周周一」的
+    %W 作为该周周数:
+      - 对普通年份的每一周，结果与直接对周五取 %W 完全相同，历史文件不受影响；
+      - 对跨年周，周一仍在上一年，周数沿用上年序号（W52），与本周大多数
+        日期的日报前缀保持一致，序列上也不会从 W51 突兀跳回 W0。
+    """
+    return int(_workweek_anchor(d).strftime("%W"))
+
+
 def _friday_of_week(d: date) -> date:
     """返回 d 所在周的周五日期。"""
     weekday = d.isocalendar()[2]  # 1=Mon .. 7=Sun
@@ -195,14 +215,15 @@ def create_note(note_type: str) -> str:
     now = datetime.now()
 
     if note_type == "daily":
-        week, weekday = _week_info(today)
+        _, weekday = _week_info(today)
+        week = workweek_weekno(today)
         filename = f"{today.isoformat()}-W{week}-D{weekday}.md"
         content = f"# Daily {today.isoformat()} (W{week} D{weekday})\n\n"
         path = _create_file(_subdir("daily"), filename, content)
 
     elif note_type == "weekly":
         friday = _friday_of_week(today)
-        week, _ = _week_info(friday)
+        week = workweek_weekno(friday)
         filename = f"{friday.isoformat()}-W{week}.md"
         content = (
             f"# Weekly {friday.isoformat()} (W{week})\n\n"
@@ -230,12 +251,12 @@ def create_note(note_type: str) -> str:
 
     elif note_type == "task":
         friday = _friday_of_week(today)
-        week, _ = _week_info(friday)
+        week = workweek_weekno(friday)
         filename = f"{friday.isoformat()}-W{week}-Task.md"
         name_stem = f"{friday.isoformat()}-W{week}-Task"
         # 从上周 Task 文件继承未完成任务
         last_friday = _last_week_friday(today)
-        last_week, _ = _week_info(last_friday)
+        last_week = workweek_weekno(last_friday)
         prev_task = os.path.join(_subdir("task"), f"{last_friday.isoformat()}-W{last_week}-Task.md")
         pending = _extract_pending_tasks(prev_task)
         content = _build_task_content(name_stem, pending)

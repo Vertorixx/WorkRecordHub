@@ -6,11 +6,11 @@
 """
 import os
 import re
-from datetime import date
+from datetime import date, timedelta
 
 from config.settings import AppSettings
 from config.i18n import I18n
-from core.note_ops import _week_info, _friday_of_week, _subdir, _create_file
+from core.note_ops import _friday_of_week, workweek_weekno, _subdir, _create_file
 from core.logger import get_logger
 
 _log = get_logger(__name__)
@@ -29,24 +29,33 @@ def _daily_files_of_week(target_date: date) -> list:
     """返回本周所有日报文件路径（按日期升序）。
 
     日报文件名: {YYYY-MM-DD}-W{周数}-D{星期}.md
+
+    注意: 周数采用 strftime("%W") 按「日历年」计算，跨年度的工作周
+    （例如 2026-12-28 ~ 2027-01-03）会被拆成两段: 周一~周四归属上一年 W52，
+    周五~周日归属当年 W0。若仍按周数精确匹配，会漏掉跨年后那几天的日报。
+    因此这里改为按「工作周日期区间（周一 ~ 周日）」圈定日报，只要日报日期
+    落在该区间内即纳入汇总，与文件名里的周数无关。
     """
-    week, _ = _week_info(target_date)
-    year = target_date.year  # 使用日历年（与 %W 算法一致）
     daily_dir = _subdir("daily")
     if not os.path.isdir(daily_dir):
         return []
-    pattern = re.compile(rf"^\d{{4}}-\d{{2}}-\d{{2}}-W{week}-D[1-7]\.md$")
+
+    # 计算 target_date 所在工作周的周一与周日
+    weekday = target_date.isocalendar()[2]  # 1=Mon .. 7=Sun
+    monday = target_date - timedelta(days=weekday - 1)
+    sunday = monday + timedelta(days=6)
+
     files = []
     for name in os.listdir(daily_dir):
-        if pattern.match(name):
-            # 校验日历周数归属与文件名一致（%W 算法）
-            try:
-                d = date.fromisoformat(name[:10])
-                d_week, _ = _week_info(d)
-                if d.year == year and d_week == week:
-                    files.append(os.path.join(daily_dir, name))
-            except ValueError:
-                continue
+        m = re.match(r"^(\d{4}-\d{2}-\d{2})-W\d+-D[1-7]\.md$", name)
+        if m is None:
+            continue
+        try:
+            d = date.fromisoformat(m.group(1))
+        except ValueError:
+            continue
+        if monday <= d <= sunday:
+            files.append(os.path.join(daily_dir, name))
     files.sort()
     return files
 
@@ -76,7 +85,7 @@ def _read_file(path: str) -> str:
 def weekly_path_for(target_date: date = None) -> str:
     """返回指定日期所在周的周报路径（不创建）。"""
     friday = _friday_of_week(target_date or date.today())
-    week, _ = _week_info(friday)
+    week = workweek_weekno(friday)
     return os.path.join(_subdir("weekly"), f"{friday.isoformat()}-W{week}.md")
 
 
@@ -99,7 +108,7 @@ def get_manual_notes(weekly_path: str) -> str:
 def publish_target_path(target_date: date = None) -> str:
     """返回发布后的周报输出路径（不写文件）。"""
     friday = _friday_of_week(target_date or date.today())
-    week, _ = _week_info(friday)
+    week = workweek_weekno(friday)
     author = AppSettings().get("author", "")
     report_base = AppSettings().get("paths.report_base", "")
     if not report_base:
@@ -114,7 +123,7 @@ def create_or_update_weekly(target_date: date = None) -> str:
     """创建或更新本周周报，将本周日报汇总到 Daily Summary。返回周报路径。"""
     today = target_date or date.today()
     friday = _friday_of_week(today)
-    week, _ = _week_info(friday)
+    week = workweek_weekno(friday)
 
     weekly_dir = _subdir("weekly")
     filename = f"{friday.isoformat()}-W{week}.md"
@@ -237,7 +246,7 @@ def publish_weekly(weekly_path: str = None, target_date: date = None) -> str:
     """提取 Manual Notes，生成正式周报到周报输出目录并返回文件路径。"""
     today = target_date or date.today()
     friday = _friday_of_week(today)
-    week, _ = _week_info(friday)
+    week = workweek_weekno(friday)
 
     if weekly_path is None:
         weekly_path = weekly_path_for(today)

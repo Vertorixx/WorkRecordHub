@@ -6,7 +6,7 @@ from datetime import date, timedelta
 from PySide6.QtWidgets import QComboBox, QDialog, QDialogButtonBox, QLabel, QVBoxLayout
 
 from config.i18n import I18n
-from core.note_ops import _friday_of_week, _subdir, _week_info
+from core.note_ops import _friday_of_week, _subdir, workweek_weekno
 from core.weekly_ops import weekly_path_for
 
 # 默认列出最近若干周；更早的历史周从日报 / 周报目录中已有的文件补充
@@ -62,7 +62,7 @@ class WeekPickerDialog(QDialog):
 
         self.combo = QComboBox()
         for friday in _week_choices():
-            week, _ = _week_info(friday)
+            week = workweek_weekno(friday)
             exists = os.path.exists(weekly_path_for(friday))
             status = I18n.tr("weekly.pick.exists" if exists else "weekly.pick.missing")
             self.combo.addItem(f"{friday.isoformat()}  W{week}  ·  {status}", friday)

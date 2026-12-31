@@ -153,8 +153,38 @@ class IndexDB:
                 (SCHEMA_VERSION,),
             )
             conn.commit()
+        # 表结构自检: CREATE TABLE IF NOT EXISTS 不会修改已存在的旧表，
+        # 若旧表缺少新版列（如 duration），直接 DROP 重建，避免查询时报
+        # "table tasks has no column named ..." 并长期回退文件解析。
+        self._ensure_task_columns(conn)
         self._conn = conn
         return conn
+
+    @staticmethod
+    def _ensure_task_columns(conn: sqlite3.Connection):
+        """若 tasks 表缺少新版列，则 DROP 后按 _SCHEMA 重建。"""
+        expected = {
+            "path", "row_idx", "week", "name", "create_time", "deadline",
+            "duration", "status", "priority", "tags", "estimate", "end_time",
+            "remark",
+        }
+        try:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(tasks)")}
+        except sqlite3.Error:
+            return
+        if cols and expected.issubset(cols):
+            return
+        conn.executescript(
+            "DROP TABLE IF EXISTS tasks;"
+            "CREATE TABLE tasks ("
+            " path TEXT NOT NULL, row_idx INTEGER NOT NULL, week TEXT,"
+            " name TEXT, create_time TEXT, deadline TEXT, duration TEXT,"
+            " status TEXT, priority TEXT, tags TEXT, estimate TEXT,"
+            " end_time TEXT, remark TEXT, PRIMARY KEY (path, row_idx));"
+            "CREATE INDEX IF NOT EXISTS idx_tasks_week ON tasks(week);"
+            "CREATE INDEX IF NOT EXISTS idx_tasks_deadline ON tasks(deadline);"
+        )
+        conn.commit()
 
     def close(self):
         with self._lock:

@@ -63,14 +63,49 @@ class TaskService(QObject):
         return tm.list_task_weeks()
 
     def all_tasks(self) -> list:
-        """全部历史周任务（跨周汇总）；索引不可用时逐周解析回退。"""
+        """全部历史周任务（跨周汇总）；索引不可用时逐周解析回退。
+
+        任务按周继承机制会把同一逻辑任务物理复制到多个周文件，
+        这里按 (name, create_time) 去重，同一任务只保留最新周文件里的
+        那份（最新状态），避免统计页把同一任务重复计数。
+        """
         rows = self._db.all_tasks()
         if rows is not None:
-            return rows
+            return self._dedupe(rows)
         tasks = []
         for _label, path in self.weeks():
             tasks.extend(self.list_tasks(path))
-        return tasks
+        return self._dedupe(tasks)
+
+    @staticmethod
+    def _dedupe(tasks: list) -> list:
+        """按 (name, create_time) 去重；保留 week 标签最新的那份。
+
+        week 字段形如 "2027-01-01-W52"，按字符串倒序取最新即可
+        （日期+周数字典序与时间序一致）。已完成/已取消任务的 end_time
+        若在任意副本中存在，则保留非空的那个，避免完成日期丢失。
+        """
+        best = {}
+        order = []  # 保持首次出现顺序，便于稳定输出
+        for t in tasks:
+            key = (t.get("name", ""), t.get("create_time", ""))
+            if key not in best:
+                best[key] = t
+                order.append(key)
+                continue
+            cur = best[key]
+            # 始终保留 week 标签更新的那份（最新周文件里的状态）
+            if (t.get("week", "") or "") >= (cur.get("week", "") or ""):
+                merged = dict(t)
+                # 新副本 end_time 为空但旧副本有值时，补回完成日期
+                if not merged.get("end_time") and cur.get("end_time"):
+                    merged["end_time"] = cur["end_time"]
+                best[key] = merged
+            elif cur.get("end_time") and not t.get("end_time"):
+                # 当前保留的副本更新但 end_time 更完整，仅补全 end_time
+                merged = dict(cur)
+                best[key] = merged
+        return [best[k] for k in order]
 
     def recent_notes(self, kind: str = None, limit: int = 50) -> list:
         """最近笔记（按修改时间倒序）；索引不可用时直接扫描目录。"""

@@ -166,9 +166,6 @@ class PublishPage(QWidget):
         self.status_label = QLabel()
         self.status_label.setObjectName("Muted")
         footer.addWidget(self.status_label, 1)
-        self.save_btn = QPushButton(I18n.tr("weekly.page.save"))
-        self.save_btn.clicked.connect(lambda: self._save_notes())
-        footer.addWidget(self.save_btn)
         self.publish_btn = QPushButton(I18n.tr("weekly.page.publish"))
         self.publish_btn.setProperty("role", "primary")
         self.publish_btn.clicked.connect(self._publish)
@@ -197,7 +194,7 @@ class PublishPage(QWidget):
         self.week_combo.blockSignals(True)
         self.week_combo.clear()
         for friday in _week_choices():
-            week = int(friday.strftime("%W"))
+            week = note_ops.workweek_weekno(friday)
             self.week_combo.addItem(f"{friday.isoformat()}  ·  W{week}", friday)
         index = self.week_combo.findData(previous) if previous else 0
         self.week_combo.setCurrentIndex(index if index >= 0 else 0)
@@ -351,7 +348,7 @@ class PublishPage(QWidget):
     def _set_busy(self, busy: bool):
         for widget in (
             self.week_combo, self.refresh_btn, self.open_btn, self.ai_btn,
-            self.save_btn, self.publish_btn,
+            self.publish_btn,
         ):
             widget.setEnabled(not busy)
         self.notes_edit.setReadOnly(busy)

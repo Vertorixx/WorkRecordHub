@@ -4,7 +4,7 @@
 
 #define MyAppName "工作笔记助手"
 #define MyAppExeName "Typora.exe"
-#define MyAppVersion "1.11.0"
+#define MyAppVersion "1.11.1"
 
 [Setup]
 AppId={{C8FC71DD-5D3B-4FEA-82F0-0221A98003CA}
