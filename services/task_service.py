@@ -119,14 +119,14 @@ class TaskService(QObject):
     # ------------------------------------------------------------------
     def add(self, name: str, deadline: str = "", status: str = "⏳",
             remark: str = "", priority: str = "", tags: str = "",
-            estimate: str = "", path: str = None) -> dict:
+            estimate: str = "", duration: str = "", path: str = None) -> dict:
         path = path or tm.current_week_task_path()
         if path == tm.current_week_task_path() and not os.path.exists(path):
             self.ensure_current_week()
         self._snapshot(path)
         task = tm.add_task(path, name=name, deadline=deadline, status=status,
                            remark=remark, priority=priority, tags=tags,
-                           estimate=estimate)
+                           estimate=estimate, duration=duration)
         self._after_write(path)
         return task
 
@@ -165,6 +165,24 @@ class TaskService(QObject):
         for i in indices:
             if 0 <= i < len(tasks):
                 tasks[i]["deadline"] = (deadline or "").strip()
+                changed += 1
+        if not changed:
+            return 0
+        self._snapshot_tasks(path, original)
+        tm._write_tasks(path, tasks)
+        self._after_write(path)
+        return changed
+
+    def set_duration(self, indices, duration: str, path: str = None) -> int:
+        """批量设置任务周期（工作日数），返回实际修改条数。"""
+        path = path or tm.current_week_task_path()
+        indices = sorted({int(i) for i in indices})
+        tasks = tm.parse_tasks(path)
+        original = [dict(t) for t in tasks]
+        changed = 0
+        for i in indices:
+            if 0 <= i < len(tasks):
+                tasks[i]["duration"] = (duration or "").strip()
                 changed += 1
         if not changed:
             return 0

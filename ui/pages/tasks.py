@@ -12,11 +12,12 @@ from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QButtonGroup, QCalendarWidget, QComboBox,
     QDateEdit, QDialog, QDialogButtonBox, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QScrollArea,
-    QStackedWidget, QTableView, QVBoxLayout, QWidget,
+    QSpinBox, QStackedWidget, QTableView, QVBoxLayout, QWidget,
 )
 
 from config.i18n import I18n
 from config.settings import AppSettings
+from core import workdays
 from core.task_manager import (
     PRIORITY_OPTIONS, STATUS_OPTIONS, current_week_task_path, priority_rank,
     task_path_for,
@@ -49,6 +50,7 @@ _COLUMNS = [
     ("name", "tasks.col.name", Qt.AlignLeft | Qt.AlignVCenter),
     ("status", "tasks.col.status", Qt.AlignCenter),
     ("deadline", "tasks.col.deadline", Qt.AlignCenter),
+    ("remaining", "tasks.col.remaining", Qt.AlignCenter),
     ("end_time", "tasks.col.end_time", Qt.AlignCenter),
     ("priority", "tasks.col.priority", Qt.AlignCenter),
     ("tags", "tasks.col.tags", Qt.AlignLeft | Qt.AlignVCenter),
@@ -163,6 +165,11 @@ class TaskTableModel(QAbstractTableModel):
             return task.get("tags") or ""
         if key == "deadline":
             return task.get("deadline") or "—"
+        if key == "remaining":
+            days = TaskTableModel._remaining(task)
+            if days is None:
+                return "—"
+            return I18n.tr("task.remaining.days", days=days)
         if key == "estimate":
             return task.get("estimate") or "—"
         if key == "end_time":
@@ -171,20 +178,30 @@ class TaskTableModel(QAbstractTableModel):
             return task.get("remark") or ""
         return ""
 
+    @staticmethod
+    def _remaining(task: dict):
+        """剩余工作日数；无有效截止日期或已完成/已取消返回 None。"""
+        if task.get("status") in ("✅", "❌"):
+            return None
+        return workdays.remaining_workdays(task.get("deadline", ""))
+
     def _foreground(self, task: dict, key: str):
         if key == "status":
             return _TONE_TOKEN.get(_STATUS_TONE.get(task.get("status"), "neutral"))
         if key == "priority":
             return _TONE_TOKEN.get(_PRIORITY_TONE.get(task.get("priority"), "neutral"))
-        if key == "deadline" and task.get("deadline"):
-            deadline = parse_deadline(task["deadline"])
-            status = task.get("status")
-            if not deadline or status in ("✅", "❌"):
+        if key == "remaining":
+            days = self._remaining(task)
+            if days is None:
                 return None
-            if deadline < self._today:
+            # 按剩余工作日数高亮：0=danger，1-2=warning，3-5=brand_text，>5=success
+            if days <= 0:
                 return "danger"
-            if deadline == self._today:
+            if days <= 2:
                 return "warning"
+            if days <= 5:
+                return "brand_text"
+            return "success"
         return None
 
 
@@ -217,6 +234,7 @@ class _BoardCard(ClickableFrame):
         meta = QHBoxLayout()
         meta.setSpacing(6)
         deadline = parse_deadline(task.get("deadline", ""))
+        remaining = TaskTableModel._remaining(task)
         if deadline:
             today = date.today()
             if task.get("status") not in ("✅", "❌") and deadline < today:
@@ -226,6 +244,18 @@ class _BoardCard(ClickableFrame):
             else:
                 tone = "neutral"
             meta.addWidget(Pill(deadline.isoformat(), tone))
+        if remaining is not None:
+            if remaining <= 0:
+                rem_tone = "danger"
+            elif remaining <= 2:
+                rem_tone = "warning"
+            elif remaining <= 5:
+                rem_tone = "brand"
+            else:
+                rem_tone = "success"
+            meta.addWidget(Pill(
+                I18n.tr("task.remaining.days", days=remaining), rem_tone
+            ))
         tags = task.get("tags") or ""
         if tags:
             tag_label = QLabel(tags)
@@ -269,6 +299,13 @@ class _BoardCard(ClickableFrame):
         menu = QMenu(self)
         act_copy = menu.addAction(I18n.tr("tasks.action.copy"))
         act_paste = menu.addAction(I18n.tr("tasks.action.paste"))
+        menu.addSeparator()
+        status_menu = menu.addMenu(I18n.tr("tasks.action.set_status"))
+        for s in STATUS_OPTIONS:
+            act = status_menu.addAction(f"{s} {status_label(s)}")
+            act.setCheckable(True)
+            act.setChecked(self.task.get("status") == s)
+            act.setData(s)
         chosen = menu.exec(self.mapToGlobal(pos))
         if chosen is act_copy:
             QApplication.clipboard().setText(
@@ -276,6 +313,10 @@ class _BoardCard(ClickableFrame):
             )
         elif chosen is act_paste:
             self._paste_new_task()
+        elif chosen is not None and chosen.data() in STATUS_OPTIONS:
+            page = self._find_tasks_page()
+            if page is not None:
+                page._set_status_tasks([self.task], chosen.data())
 
     def _paste_new_task(self):
         text = QApplication.clipboard().text().strip()
@@ -381,13 +422,19 @@ class _BoardColumn(QFrame):
 # 批量设置截止时间
 # ---------------------------------------------------------------------------
 class _DeadlineDialog(QDialog):
-    """给选中的任务统一设置截止日期，或清空截止。"""
+    """给选中的任务统一设置截止日期，或清空截止。
+
+    两种模式二选一：
+      - 按日期：直接指定某一天
+      - 按工作日数：从今天起数 N 个工作日（自动避开周末与法定节假日）
+    """
 
     def __init__(self, count: int, parent=None):
         super().__init__(parent)
         self.setWindowTitle(I18n.tr("tasks.batch.deadline_title"))
         self.setMinimumWidth(360)
         self.result_deadline = None
+        self.result_duration = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
@@ -400,6 +447,19 @@ class _DeadlineDialog(QDialog):
         self.ed_date.setCalendarPopup(True)
         self.ed_date.setDisplayFormat("yyyy-MM-dd")
         root.addWidget(self.ed_date)
+
+        sep = QLabel(I18n.tr("tasks.batch.duration_or"))
+        sep.setObjectName("Muted")
+        sep.setAlignment(Qt.AlignCenter)
+        root.addWidget(sep)
+
+        self.spin_duration = QSpinBox()
+        self.spin_duration.setRange(0, 365)
+        self.spin_duration.setSingleStep(1)
+        self.spin_duration.setSpecialValueText(I18n.tr("task.duration.none"))
+        self.spin_duration.setSuffix(" " + I18n.tr("task.duration.unit"))
+        self.spin_duration.setValue(0)
+        root.addWidget(self.spin_duration)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.button(QDialogButtonBox.Ok).setText(I18n.tr("config.button.save"))
@@ -414,10 +474,23 @@ class _DeadlineDialog(QDialog):
 
     def _on_clear(self):
         self.result_deadline = ""
+        self.result_duration = ""
         self.accept()
 
     def _on_accept(self):
-        self.result_deadline = self.ed_date.date().toString("yyyy-MM-dd")
+        dur = self.spin_duration.value()
+        if dur > 0:
+            try:
+                self.result_deadline = workdays.deadline_from_duration(
+                    date.today(), dur
+                )
+                self.result_duration = str(dur)
+            except (TypeError, ValueError):
+                self.result_deadline = ""
+                self.result_duration = ""
+        else:
+            self.result_deadline = self.ed_date.date().toString("yyyy-MM-dd")
+            self.result_duration = ""
         self.accept()
 
 
@@ -715,21 +788,22 @@ class TasksPage(QWidget):
         header = self._table.horizontalHeader()
         header.setMinimumSectionSize(48)
         header.setSectionResizeMode(0, QHeaderView.Interactive)
-        # 列顺序: 0名称 1状态 2截止 3完成时间 4优先级 5标签 6耗时 7备注
+        # 列顺序: 0名称 1状态 2截止 3剩余 4完成时间 5优先级 6标签 7耗时 8备注
         header.setSectionResizeMode(1, QHeaderView.ResizeToContents)
-        for col in (2, 3, 4, 5, 6):
+        for col in (2, 3, 4, 5, 6, 7):
             header.setSectionResizeMode(col, QHeaderView.Interactive)
-        header.setSectionResizeMode(7, QHeaderView.Stretch)
+        header.setSectionResizeMode(8, QHeaderView.Stretch)
         try:
             name_width = int(self._s.get("ui.tasks.name_width", 360) or 360)
         except (TypeError, ValueError):
             name_width = 360
         self._table.setColumnWidth(0, max(160, name_width))
         self._table.setColumnWidth(2, 100)
-        self._table.setColumnWidth(3, 100)
-        self._table.setColumnWidth(4, 72)
-        self._table.setColumnWidth(5, 120)
-        self._table.setColumnWidth(6, 72)
+        self._table.setColumnWidth(3, 90)
+        self._table.setColumnWidth(4, 100)
+        self._table.setColumnWidth(5, 72)
+        self._table.setColumnWidth(6, 120)
+        self._table.setColumnWidth(7, 72)
 
         self._column_visible = self._load_column_state()
         self._apply_column_visibility()
@@ -1019,7 +1093,12 @@ class TasksPage(QWidget):
         act_paste = menu.addAction(I18n.tr("tasks.action.paste"))
         menu.addSeparator()
         act_edit = menu.addAction(I18n.tr("task.viewer.update"))
-        act_done = menu.addAction(I18n.tr("tasks.batch.finish"))
+        status_menu = menu.addMenu(I18n.tr("tasks.action.set_status"))
+        for s in STATUS_OPTIONS:
+            act = status_menu.addAction(f"{s} {status_label(s)}")
+            act.setCheckable(True)
+            act.setChecked(task.get("status") == s)
+            act.setData(s)
         act_delete = menu.addAction(I18n.tr("tasks.batch.delete"))
         chosen = menu.exec(self._table.viewport().mapToGlobal(pos))
         if chosen is act_copy:
@@ -1028,10 +1107,10 @@ class TasksPage(QWidget):
             self._paste_from_clipboard()
         elif chosen is act_edit:
             self._edit_task(task)
-        elif chosen is act_done:
-            self._set_status_tasks([task], "✅")
         elif chosen is act_delete:
             self._delete_tasks([task])
+        elif chosen is not None and chosen.data() in STATUS_OPTIONS:
+            self._set_status_tasks([task], chosen.data())
 
     def _copy_task_name(self, task: dict):
         name = task.get("name") or I18n.tr("task.unnamed")
@@ -1073,6 +1152,12 @@ class TasksPage(QWidget):
         act_paste = menu.addAction(I18n.tr("tasks.action.paste"))
         menu.addSeparator()
         act_edit = menu.addAction(I18n.tr("task.viewer.update"))
+        status_menu = menu.addMenu(I18n.tr("tasks.action.set_status"))
+        for s in STATUS_OPTIONS:
+            act = status_menu.addAction(f"{s} {status_label(s)}")
+            act.setCheckable(True)
+            act.setChecked(task.get("status") == s)
+            act.setData(s)
         chosen = menu.exec(row.mapToGlobal(pos))
         if chosen is act_copy:
             self._copy_task_name(task)
@@ -1080,6 +1165,8 @@ class TasksPage(QWidget):
             self._paste_from_clipboard()
         elif chosen is act_edit:
             self._edit_task(task)
+        elif chosen is not None and chosen.data() in STATUS_OPTIONS:
+            self._set_status_tasks([task], chosen.data())
 
     def _open_row(self, index: QModelIndex):
         task = self._model.task_at(index.row())
@@ -1250,6 +1337,10 @@ class TasksPage(QWidget):
             self._service.set_deadline(
                 indices, dialog.result_deadline, path=path
             )
+            if dialog.result_duration is not None:
+                self._service.set_duration(
+                    indices, dialog.result_duration, path=path
+                )
 
     def _batch_delete(self):
         self._delete_tasks(self._selected_tasks())

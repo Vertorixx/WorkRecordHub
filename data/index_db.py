@@ -16,7 +16,7 @@ from core.logger import get_logger
 
 _log = get_logger(__name__)
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 _NOTE_KINDS = ("daily", "weekly", "meeting", "bug", "project")
 _TASK_SUFFIX = "-Task.md"
 
@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     name TEXT,
     create_time TEXT,
     deadline TEXT,
+    duration TEXT,
     status TEXT,
     priority TEXT,
     tags TEXT,
@@ -203,6 +204,7 @@ class IndexDB:
             "name": row["name"] or "",
             "create_time": row["create_time"] or "",
             "deadline": row["deadline"] or "",
+            "duration": row["duration"] or "",
             "status": row["status"] or "",
             "priority": row["priority"] or "",
             "tags": row["tags"] or "",
@@ -217,9 +219,9 @@ class IndexDB:
         rows = [
             (
                 path, i, week, t.get("name", ""), t.get("create_time", ""),
-                t.get("deadline", ""), t.get("status", ""), t.get("priority", ""),
-                t.get("tags", ""), t.get("estimate", ""), t.get("end_time", ""),
-                t.get("remark", ""),
+                t.get("deadline", ""), t.get("duration", ""), t.get("status", ""),
+                t.get("priority", ""), t.get("tags", ""), t.get("estimate", ""),
+                t.get("end_time", ""), t.get("remark", ""),
             )
             for i, t in enumerate(tasks)
         ]
@@ -227,8 +229,8 @@ class IndexDB:
             conn.execute("DELETE FROM tasks WHERE path = ?", (path,))
             conn.executemany(
                 "INSERT INTO tasks(path, row_idx, week, name, create_time, deadline,"
-                " status, priority, tags, estimate, end_time, remark)"
-                " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " duration, status, priority, tags, estimate, end_time, remark)"
+                " VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 rows,
             )
             conn.execute(

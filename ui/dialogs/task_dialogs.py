@@ -8,12 +8,13 @@ from PySide6.QtWidgets import (
     QApplication, QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QTableWidget,
     QTableWidgetItem, QHeaderView, QPushButton, QLineEdit, QComboBox, QTextEdit,
     QCalendarWidget, QDialogButtonBox, QLabel, QMessageBox, QWidget, QDateEdit,
-    QDateTimeEdit, QAbstractSpinBox, QMenu,
+    QDateTimeEdit, QAbstractSpinBox, QMenu, QSpinBox,
 )
 from PySide6.QtGui import QColor
 
 from config.i18n import I18n
 from core import task_manager as tm
+from core import workdays
 from core.task_manager import (
     parse_tasks, add_task, update_task, finish_task,
     STATUS_OPTIONS, PRIORITY_OPTIONS, current_week_task_path,
@@ -127,10 +128,30 @@ class TaskEditDialog(QDialog):
         self.ed_name = QLineEdit(self._task.get("name", ""))
         layout.addRow(I18n.tr("task.field.name"), self.ed_name)
 
-        # 截至时间：日历 + 日期输入
+        # 任务周期：可自由输入任意天数，支持鼠标滚轮滚动调整
+        self.spin_duration = QSpinBox()
+        self.spin_duration.setRange(0, 365)
+        self.spin_duration.setSingleStep(1)
+        self.spin_duration.setSpecialValueText(I18n.tr("task.duration.none"))
+        self.spin_duration.setSuffix(" " + I18n.tr("task.duration.unit"))
+        # 已有任务的工作日数回显；无法解析时按 0（不设置）处理
+        cur_duration = str(self._task.get("duration", "") or "").strip()
+        try:
+            self.spin_duration.setValue(int(cur_duration))
+        except (TypeError, ValueError):
+            self.spin_duration.setValue(0)
+        self.spin_duration.valueChanged.connect(self._on_duration_changed)
+        layout.addRow(I18n.tr("task.field.duration"), self.spin_duration)
+
+        # 截至时间：日期输入（可手动覆盖，选了周期后自动填充）
+        deadline = self._task.get("deadline", "")
+        self.ed_deadline = QLineEdit(deadline)
+        self.ed_deadline.setPlaceholderText("YYYY-MM-DD")
+        layout.addRow(I18n.tr("task.field.deadline"), self.ed_deadline)
+
+        # 日历：仅用于手动选择/微调截止日期，选择周期时会自动联动
         self.calendar = QCalendarWidget()
         self.calendar.setGridVisible(True)
-        deadline = self._task.get("deadline", "")
         if deadline:
             try:
                 y, m, d = [int(x) for x in deadline.split("-")]
@@ -139,12 +160,9 @@ class TaskEditDialog(QDialog):
                 self.calendar.setSelectedDate(date.today())
         else:
             self.calendar.setSelectedDate(date.today())
-        self.ed_deadline = QLineEdit(deadline)
-        self.ed_deadline.setPlaceholderText("YYYY-MM-DD")
         self.calendar.clicked.connect(
-            lambda qd: self.ed_deadline.setText(qd.toString("yyyy-MM-dd"))
+            lambda qd: self._set_deadline_text(qd.toString("yyyy-MM-dd"))
         )
-        layout.addRow(I18n.tr("task.field.deadline"), self.ed_deadline)
         layout.addRow(I18n.tr("task.field.deadline_calendar"), self.calendar)
 
         # 状态
@@ -193,6 +211,37 @@ class TaskEditDialog(QDialog):
         btns.rejected.connect(self.reject)
         layout.addRow(btns)
 
+    # ------------------------------------------------------------------
+    # 周期 / 截止日期联动
+    # ------------------------------------------------------------------
+    def _set_deadline_text(self, text: str):
+        """同步更新截止日期输入框与日历选中日期。"""
+        self.ed_deadline.setText(text)
+        if text:
+            qd = QDate.fromString(text, "yyyy-MM-dd")
+            if qd.isValid():
+                self.calendar.setSelectedDate(qd)
+
+    def _on_duration_changed(self, duration: int):
+        """调整任务周期 → 按工作日自动推算截止日期（避开周末与法定节假日）。
+
+        duration 为 0（显示「不设置」）时不覆盖用户已有的截止日期输入。
+        """
+        if duration <= 0:
+            return
+        start = date.today()
+        # 更新模式下以任务创建时间为推算起点，更贴近原计划
+        if self._mode == "update":
+            create_time = (self._task.get("create_time") or "").strip()
+            if len(create_time) >= 10:
+                try:
+                    start = date.fromisoformat(create_time[:10])
+                except ValueError:
+                    pass
+        deadline = workdays.deadline_from_duration(start, duration)
+        if deadline:
+            self._set_deadline_text(deadline)
+
     def _on_save(self):
         name = self.ed_name.text().strip()
         if not name:
@@ -208,9 +257,14 @@ class TaskEditDialog(QDialog):
                 QMessageBox.warning(self, I18n.tr("error.title"),
                                     I18n.tr("task.error.date_format"))
                 return
+        duration = str(self.spin_duration.value() or "").strip()
+        # 0 表示不设置，存为空字符串
+        if duration == "0":
+            duration = ""
         self.result_data = {
             "name": name,
             "deadline": deadline,
+            "duration": duration,
             "status": self.cmb_status.currentData(),
             "priority": self.cmb_priority.currentData(),
             "tags": self.ed_tags.text().strip(),

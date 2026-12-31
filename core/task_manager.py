@@ -226,6 +226,7 @@ def parse_tasks(task_path: str) -> List[Dict]:
             "name": cells[TASK_COL_IDX["Task"]],
             "create_time": cells[TASK_COL_IDX["创建时间"]],
             "deadline": cells[TASK_COL_IDX["DeadLine"]],
+            "duration": cells[TASK_COL_IDX["工作日数"]],
             "status": cells[TASK_COL_IDX["完成度"]],
             "priority": cells[TASK_COL_IDX["优先级"]],
             "tags": cells[TASK_COL_IDX["标签"]],
@@ -270,7 +271,8 @@ def _write_tasks(task_path: str, tasks: List[Dict]):
     sep = TASK_SEPARATOR
     rows = [
         f"| {_sanitize_cell(t['name'])} | {_sanitize_cell(t['create_time'])} "
-        f"| {_sanitize_cell(t['deadline'])} | {_sanitize_cell(t['status'])} "
+        f"| {_sanitize_cell(t['deadline'])} | {_sanitize_cell(t.get('duration', ''))} "
+        f"| {_sanitize_cell(t['status'])} "
         f"| {_sanitize_cell(t.get('priority', ''))} | {_sanitize_cell(t.get('tags', ''))} "
         f"| {_sanitize_cell(t.get('estimate', ''))} | {_sanitize_cell(t['end_time'])} "
         f"| {_sanitize_cell(t['remark'])} |"
@@ -312,13 +314,14 @@ def _write_tasks(task_path: str, tasks: List[Dict]):
 
 def add_task(task_path: str, name: str, deadline: str, status: str = "⏳",
              remark: str = "", priority: str = "", tags: str = "",
-             estimate: str = "") -> Dict:
+             estimate: str = "", duration: str = "") -> Dict:
     """添加一个新任务。创建时间为当前时间，结束时间为空。"""
     tasks = parse_tasks(task_path)
     task = {
         "name": name,
         "create_time": datetime.now().strftime(DATETIME_FMT),
         "deadline": deadline,
+        "duration": (duration or "").strip(),
         "status": status,
         "priority": (priority or "").strip().upper(),
         "tags": normalize_tags(tags),
@@ -333,7 +336,7 @@ def add_task(task_path: str, name: str, deadline: str, status: str = "⏳",
 
 def update_task(task_path: str, index: int, name: str = None, deadline: str = None,
                 status: str = None, remark: str = None, priority: str = None,
-                tags: str = None, estimate: str = None) -> Optional[Dict]:
+                tags: str = None, estimate: str = None, duration: str = None) -> Optional[Dict]:
     """更新指定索引的任务。返回更新后的任务，索引越界返回 None。"""
     tasks = parse_tasks(task_path)
     if index < 0 or index >= len(tasks):
@@ -343,6 +346,8 @@ def update_task(task_path: str, index: int, name: str = None, deadline: str = No
         t["name"] = name
     if deadline is not None:
         t["deadline"] = deadline
+    if duration is not None:
+        t["duration"] = (duration or "").strip()
     if status is not None:
         t["status"] = status
         # 如果变更为已完成/已取消，设置结束时间

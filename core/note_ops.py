@@ -84,33 +84,40 @@ def open_in_editor(filepath: str) -> bool:
 _INHERIT_STATUSES = {"⏳", "🔵", "⏸", "🔴"}
 
 # Task 表格列定义:
-# Task | 创建时间 | DeadLine | 完成度 | 优先级 | 标签 | 预计耗时 | 结束时间 | 备注
+# Task | 创建时间 | DeadLine | 工作日数 | 完成度 | 优先级 | 标签 | 预计耗时 | 结束时间 | 备注
 TASK_COLUMNS = [
-    "Task", "创建时间", "DeadLine", "完成度",
+    "Task", "创建时间", "DeadLine", "工作日数", "完成度",
     "优先级", "标签", "预计耗时", "结束时间", "备注",
 ]
 TASK_COL_IDX = {name: i for i, name in enumerate(TASK_COLUMNS)}
-TASK_SEPARATOR = "| --- | :---: | :---: | :---: | :---: | --- | :---: | :---: | --- |"
+TASK_SEPARATOR = "| --- | :---: | :---: | :---: | :---: | :---: | --- | :---: | :---: | --- |"
 
 # Task 文件最少行数（含表头与状态对照表；用户后续填任务的空间下限）
 MIN_TASK_LINES = 20
 
 
 def normalize_task_cells(cells: list):
-    """把旧版 4 列 / 6 列 / 新版 9 列任务行统一成 9 列。
+    """把旧版 4 列 / 6 列 / 9 列 / 新版 10 列任务行统一成 10 列。
 
+    新旧列布局（新版在 DeadLine 后多一列「工作日数」）:
+      新版 10 列: Task | 创建时间 | DeadLine | 工作日数 | 完成度 | 优先级 | 标签 | 预计耗时 | 结束时间 | 备注
+      旧版 9 列: Task | 创建时间 | DeadLine | 完成度 | 优先级 | 标签 | 预计耗时 | 结束时间 | 备注
     返回 None 表示列数无法识别，调用方应跳过该行。
     """
     cells = [str(c).strip() for c in cells]
     count = len(cells)
     if count == len(TASK_COLUMNS):
         return cells
+    if count == 9:
+        # 旧版: Task | 创建时间 | DeadLine | 完成度 | 优先级 | 标签 | 预计耗时 | 结束时间 | 备注
+        return [cells[0], cells[1], cells[2], "", cells[3], cells[4], cells[5],
+                cells[6], cells[7], cells[8]]
     if count == 6:
         # 旧版: Task | 创建时间 | DeadLine | 完成度 | 结束时间 | 备注
-        return [cells[0], cells[1], cells[2], cells[3], "", "", "", cells[4], cells[5]]
+        return [cells[0], cells[1], cells[2], "", cells[3], "", "", "", cells[4], cells[5]]
     if count == 4:
         # 更早版本: Task | DeadLine | 完成度 | 备注
-        return [cells[0], "", cells[1], cells[2], "", "", "", "", cells[3]]
+        return [cells[0], "", cells[1], "", cells[2], "", "", "", "", cells[3]]
     return None
 
 
